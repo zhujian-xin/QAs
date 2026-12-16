@@ -234,7 +234,206 @@ enum ConfigImporter {
 }
 let storage = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/QAs/actions.json")
 let legacyStorage = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Quick Actions/actions.json")
+let activeLedgerURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/QAs/active_jobs.json")
 let testing = CommandLine.arguments.contains("--check")
+
+struct ActiveJobRecord: Codable {
+    let actionID: String
+    let pid: Int32
+    let pgid: Int32
+}
+
+enum JobLedger {
+    static func write(_ records: [ActiveJobRecord]) {
+        let fm = FileManager.default
+        let dir = activeLedgerURL.deletingLastPathComponent()
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        if records.isEmpty {
+            try? fm.removeItem(at: activeLedgerURL)
+            return
+        }
+        if let data = try? JSONEncoder().encode(records) {
+            try? data.write(to: activeLedgerURL, options: .atomic)
+        }
+    }
+
+    static func terminateProcess(pid: Int32, pgid: Int32) {
+        let selfPGID = getpgrp()
+        let selfPID = getpid()
+        guard pid > 1, pid != selfPID else { return }
+        if pgid > 1 && pgid != selfPGID {
+            kill(-pgid, SIGTERM)
+        } else {
+            kill(pid, SIGTERM)
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+            if kill(pid, 0) == 0 {
+                if pgid > 1 && pgid != selfPGID {
+                    kill(-pgid, SIGKILL)
+                } else {
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+
+    static func reapPreviousOrphans() {
+        guard let data = try? Data(contentsOf: activeLedgerURL),
+              let records = try? JSONDecoder().decode([ActiveJobRecord].self, from: data) else {
+            return
+        }
+        try? FileManager.default.removeItem(at: activeLedgerURL)
+        guard !records.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async {
+            for rec in records {
+                guard rec.pid > 1, kill(rec.pid, 0) == 0 else { continue }
+                let out = ProcessScanner.runCapture("/bin/ps", ["-o", "ppid=", "-p", String(rec.pid)])
+                let ppid = Int32(out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
+                // Only auto-reap if truly detached (PPID == 1) to guarantee zero false positives
+                if ppid == 1 {
+                    terminateProcess(pid: rec.pid, pgid: rec.pgid)
+                }
+            }
+        }
+    }
+}
+
+struct ProjectProcess: Identifiable, Hashable {
+    enum Kind: Int {
+        case orphan = 0
+        case managed = 1
+        case external = 2
+    }
+    let pid: Int32
+    let ppid: Int32
+    let pgid: Int32
+    let elapsed: String
+    let name: String
+    let command: String
+    let cwd: String
+    let ports: [String]
+    let kind: Kind
+    let managedActionID: String?
+    var id: Int32 { pid }
+}
+
+enum ProcessScanner {
+    static func runCapture(_ executable: String, _ arguments: [String]) -> String {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+        } catch {
+            return ""
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func scan(projectPath: String, managedJobs: [(actionID: String, pid: Int32, pgid: Int32)]) -> [ProjectProcess] {
+        let normRoot = URL(fileURLWithPath: projectPath).standardizedFileURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let rootPath = "/" + normRoot
+        guard rootPath.count > 1 else { return [] }
+
+        let selfPID = getpid()
+        let selfPGID = getpgrp()
+
+        // 1. Batch fetch CWD of processes via lsof
+        var cwdByPID: [Int32: String] = [:]
+        let cwdOut = runCapture("/usr/sbin/lsof", ["-d", "cwd", "-F", "pn"])
+        var curPID: Int32 = 0
+        for line in cwdOut.split(separator: "\n", omittingEmptySubsequences: true) {
+            if line.hasPrefix("p"), let p = Int32(line.dropFirst()) {
+                curPID = p
+            } else if line.hasPrefix("n"), curPID > 0 {
+                cwdByPID[curPID] = String(line.dropFirst())
+            }
+        }
+
+        // 2. Batch fetch listening TCP ports via lsof
+        var portsByPID: [Int32: Set<String>] = [:]
+        let portOut = runCapture("/usr/sbin/lsof", ["-iTCP", "-sTCP:LISTEN", "-P", "-n", "-F", "pn"])
+        curPID = 0
+        for line in portOut.split(separator: "\n", omittingEmptySubsequences: true) {
+            if line.hasPrefix("p"), let p = Int32(line.dropFirst()) {
+                curPID = p
+            } else if line.hasPrefix("n"), curPID > 0 {
+                let raw = String(line.dropFirst())
+                if let colon = raw.lastIndex(of: ":") {
+                    let port = String(raw[raw.index(after: colon)...])
+                    if !port.isEmpty {
+                        portsByPID[curPID, default: []].insert(":\(port)")
+                    }
+                }
+            }
+        }
+
+        // 3. Parse ps output
+        let psOut = runCapture("/bin/ps", ["-axo", "pid=,ppid=,pgid=,etime=,comm="])
+        let argsOut = runCapture("/bin/ps", ["-axo", "pid=,args="])
+        var argsByPID: [Int32: String] = [:]
+        for line in argsOut.split(separator: "\n", omittingEmptySubsequences: true) {
+            let trimmed = line.drop(while: { $0 == " " })
+            guard let sp = trimmed.firstIndex(of: " "), let p = Int32(trimmed[..<sp]) else { continue }
+            argsByPID[p] = String(trimmed[sp...]).trimmingCharacters(in: .whitespaces)
+        }
+
+        let managedByPGID: [Int32: String] = Dictionary(managedJobs.map { ($0.pgid, $0.actionID) }, uniquingKeysWith: { first, _ in first })
+        let managedByPID: [Int32: String] = Dictionary(managedJobs.map { ($0.pid, $0.actionID) }, uniquingKeysWith: { first, _ in first })
+        let ignoredBins: Set<String> = ["ps", "lsof", "QAs", "Finder", "Spotlight", "mdworker", "mdworker_shared", "mds", "mds_stores"]
+
+        var results: [ProjectProcess] = []
+        for line in psOut.split(separator: "\n", omittingEmptySubsequences: true) {
+            let parts = line.split(maxSplits: 4, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count >= 5,
+                  let pid = Int32(parts[0]),
+                  let ppid = Int32(parts[1]),
+                  let pgid = Int32(parts[2]) else { continue }
+            if pid == selfPID || pgid == selfPGID || pid <= 1 { continue }
+
+            let elapsed = String(parts[3])
+            let commRaw = String(parts[4])
+            let binName = URL(fileURLWithPath: commRaw).lastPathComponent
+            if ignoredBins.contains(binName) { continue }
+
+            let cwd = cwdByPID[pid] ?? ""
+            let args = argsByPID[pid] ?? commRaw
+            let cwdMatch = (cwd == rootPath || cwd.hasPrefix(rootPath + "/"))
+            let argsMatch = args.contains(rootPath)
+            guard cwdMatch || argsMatch else { continue }
+
+            let managedID = managedByPID[pid] ?? managedByPGID[pgid]
+            let kind: ProjectProcess.Kind = managedID != nil ? .managed : (ppid == 1 ? .orphan : .external)
+            let ports = Array(portsByPID[pid] ?? []).sorted()
+
+            results.append(ProjectProcess(
+                pid: pid,
+                ppid: ppid,
+                pgid: pgid,
+                elapsed: elapsed,
+                name: binName,
+                command: args,
+                cwd: cwd,
+                ports: ports,
+                kind: kind,
+                managedActionID: managedID
+            ))
+        }
+
+        return results.sorted { a, b in
+            if a.kind.rawValue != b.kind.rawValue { return a.kind.rawValue < b.kind.rawValue }
+            if a.ports.isEmpty != b.ports.isEmpty { return !a.ports.isEmpty }
+            return a.pid < b.pid
+        }
+    }
+}
 extension Color {
     init(hex: String) {
         let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
@@ -461,6 +660,31 @@ final class Runner: ObservableObject {
         if current == nil { selected = projects.flatMap(\.actions).first?.id ?? "" }
     }
 
+    private func syncActiveLedger() {
+        guard !testing else { return }
+        let records = jobs.compactMap { (actionID, proc) -> ActiveJobRecord? in
+            let pid = proc.processIdentifier
+            guard pid > 1 else { return nil }
+            let pgid = getpgid(pid)
+            return ActiveJobRecord(actionID: actionID, pid: pid, pgid: pgid > 1 ? pgid : pid)
+        }
+        JobLedger.write(records)
+    }
+
+    func terminateAllJobs() {
+        let selfPGID = getpgrp()
+        for p in jobs.values where p.processIdentifier > 1 {
+            let pid = p.processIdentifier
+            let pgid = getpgid(pid)
+            if pgid > 1 && pgid != selfPGID {
+                kill(-pgid, SIGTERM)
+            } else {
+                kill(pid, SIGTERM)
+            }
+        }
+        if !testing { JobLedger.write([]) }
+    }
+
     init() {
         do {
             try ensureStorageReady()
@@ -469,7 +693,10 @@ final class Runner: ObservableObject {
         } catch {
             self.error = error.localizedDescription
         }
-        if !testing { startConfigWatcher() }
+        if !testing {
+            JobLedger.reapPreviousOrphans()
+            startConfigWatcher()
+        }
     }
 
     deinit {
@@ -561,6 +788,7 @@ final class Runner: ObservableObject {
         startedAt[id] = Date()
         jobs[id] = process
         state[id] = "运行中"
+        syncActiveLedger()
         DispatchQueue.global().async {
             var pending = Data()
             while true {
@@ -582,6 +810,7 @@ final class Runner: ObservableObject {
             DispatchQueue.main.async {
                 self.startedAt[id] = nil
                 self.jobs[id] = nil
+                self.syncActiveLedger()
                 if self.restarting.remove(id) != nil {
                     self.start(project, action, restarted: true)
                 } else {
@@ -617,9 +846,13 @@ final class Runner: ObservableObject {
         }
         let pid = p.processIdentifier
         guard pid > 1 else {return}
-        kill(-pid,SIGTERM)
+        let pgid = getpgid(pid)
+        let selfPGID = getpgrp()
+        if pgid > 1 && pgid != selfPGID { kill(-pgid, SIGTERM) } else { kill(pid, SIGTERM) }
         DispatchQueue.main.asyncAfter(deadline:.now()+2) {
-            if self.jobs[id] === p {kill(-pid,SIGKILL)}
+            if self.jobs[id] === p {
+                if pgid > 1 && pgid != selfPGID { kill(-pgid, SIGKILL) } else { kill(pid, SIGKILL) }
+            }
         }
     }
 }
@@ -933,10 +1166,10 @@ struct OnboardingView: View {
             id: "run",
             number: "03",
             icon: "play.circle.fill",
-            title: "一键启停与实时日志",
+            title: "一键启停、进程检测与日志",
             highlights: [
                 "支持启动、停止、防连点旋转重启与时间标记",
-                "侧边栏紧凑时长，详情页与悬停看完整时长",
+                "点击「进程」可一键扫描项目下进程/端口并指定关闭，异常退出后下次启动自动清理幽灵进程",
                 "终端日志实时流式输出，支持一键复制与清空"
             ]
         ),
@@ -2095,6 +2328,332 @@ struct FolderFoldBar: View {
     }
 }
 
+struct ProjectProcessesView: View {
+    @ObservedObject var model: Runner
+    let project: Project
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.themeAccent) private var accent
+    @Environment(\.themeOnAccent) private var onAccent
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var processes: [ProjectProcess] = []
+    @State private var selectedPIDs = Set<Int32>()
+    @State private var scanning = false
+    @State private var showAllProcesses = false
+
+    private var managedProcesses: [ProjectProcess] {
+        processes.filter { $0.kind == .managed }
+    }
+
+    private var otherProcesses: [ProjectProcess] {
+        processes.filter { $0.kind != .managed }
+    }
+
+    private var visibleProcesses: [ProjectProcess] {
+        showAllProcesses ? processes : managedProcesses
+    }
+
+    private var orphans: [ProjectProcess] {
+        processes.filter { $0.kind == .orphan }
+    }
+
+    private var moreButtonTitle: String {
+        if !orphans.isEmpty {
+            return "查看更多进程（共 \(otherProcesses.count) 个，含 \(orphans.count) 个幽灵孤儿）"
+        }
+        return "查看更多进程（\(otherProcesses.count) 个其他进程）"
+    }
+
+    private func refresh() {
+        guard !scanning else { return }
+        scanning = true
+        let path = project.path
+        let managed: [(actionID: String, pid: Int32, pgid: Int32)] = model.jobs.compactMap { (id, proc) in
+            let pid = proc.processIdentifier
+            guard pid > 1 else { return nil }
+            let pgid = getpgid(pid)
+            return (id, pid, pgid > 1 ? pgid : pid)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = ProcessScanner.scan(projectPath: path, managedJobs: managed)
+            DispatchQueue.main.async {
+                processes = found
+                let valid = Set((showAllProcesses ? found : found.filter { $0.kind == .managed }).map(\.pid))
+                selectedPIDs = selectedPIDs.intersection(valid)
+                scanning = false
+            }
+        }
+    }
+
+    private func killItems(_ items: [ProjectProcess]) {
+        guard !items.isEmpty else { return }
+        var stoppedActions = Set<String>()
+        var killedPGIDs = Set<Int32>()
+        for item in items {
+            if let actionID = item.managedActionID {
+                if stoppedActions.insert(actionID).inserted {
+                    model.stop(actionID)
+                }
+            } else {
+                // If process is its own group leader, terminate its whole group cleanly; otherwise terminate that PID
+                if item.pgid == item.pid && item.pgid > 1 && item.pgid != getpgrp() {
+                    if killedPGIDs.insert(item.pgid).inserted {
+                        JobLedger.terminateProcess(pid: item.pid, pgid: item.pgid)
+                    }
+                } else {
+                    JobLedger.terminateProcess(pid: item.pid, pgid: -1)
+                }
+            }
+        }
+        selectedPIDs.subtract(items.map(\.pid))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            refresh()
+        }
+    }
+
+    private func kindBadge(_ kind: ProjectProcess.Kind) -> some View {
+        switch kind {
+        case .orphan:
+            return StatusBadge(text: "幽灵孤儿", tone: Theme.danger)
+        case .managed:
+            return StatusBadge(text: "QAs 托管", tone: accent)
+        case .external:
+            return StatusBadge(text: "外部进程", tone: .secondary)
+        }
+    }
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let visible = visibleProcesses
+        let selectedVisible = selectedPIDs.intersection(Set(visible.map(\.pid)))
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .frame(width: 36, height: 36)
+                    .background(accent.opacity(dark ? 0.18 : 0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(accent.opacity(0.22), lineWidth: 1))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("项目进程检测 · \(project.name)")
+                        .font(.system(size: 16.5, weight: .bold))
+                        .lineLimit(1)
+                    Text(project.path)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                if !orphans.isEmpty {
+                    Button { killItems(orphans) } label: {
+                        Label("清理幽灵 (\(orphans.count))", systemImage: "flame.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                    }
+                    .buttonStyle(ActionStyle(tone: Theme.danger, variant: .tinted, radius: 7))
+                    .help("一键关闭该项目下所有 PPID=1 的孤儿残留进程")
+                }
+                Button { refresh() } label: {
+                    HStack(spacing: 5) {
+                        if scanning {
+                            ProgressView().controlSize(.mini).scaleEffect(0.8)
+                        } else {
+                            Image(systemName: "arrow.clockwise").font(.system(size: 11.5, weight: .semibold))
+                        }
+                        Text("刷新").font(.system(size: 12, weight: .medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                }
+                .buttonStyle(ActionStyle(tone: .primary, variant: .outlined, radius: 7))
+                .disabled(scanning)
+            }
+
+            Group {
+                if scanning && processes.isEmpty {
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("正在扫描目录关联进程与监听端口...")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 240)
+                } else if visible.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "checkmark.shield")
+                            .font(.system(size: 28, weight: .light))
+                            .foregroundStyle(accent.opacity(0.85))
+                            .accessibilityHidden(true)
+                        Text(showAllProcesses ? "未检测到该目录下的运行中进程" : "当前无 QAs 托管的运行中进程")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text(otherProcesses.isEmpty
+                             ? "当前项目目录干净，无残留幽灵进程或占用端口的后台服务"
+                             : "检测到目录下还有 \(otherProcesses.count) 个非 QAs 托管进程，可点击下方展开查看")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        if !showAllProcesses && !otherProcesses.isEmpty {
+                            Button {
+                                showAllProcesses = true
+                            } label: {
+                                Label(moreButtonTitle, systemImage: "chevron.down.circle")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 30)
+                            }
+                            .buttonStyle(ActionStyle(tone: orphans.isEmpty ? accent : Theme.danger, variant: .tinted, radius: 7))
+                            .padding(.top, 4)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 240)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 7) {
+                            ForEach(visible) { item in
+                                let checked = selectedVisible.contains(item.pid)
+                                HStack(alignment: .center, spacing: 10) {
+                                    Button {
+                                        if checked { selectedPIDs.remove(item.pid) } else { selectedPIDs.insert(item.pid) }
+                                    } label: {
+                                        Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                            .font(.system(size: 15))
+                                            .foregroundStyle(checked ? accent : .secondary)
+                                            .frame(width: 22, height: 22)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(checked ? "取消选择 \(item.name)" : "选择 \(item.name)")
+
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(item.name)
+                                                .font(.system(size: 13, weight: .semibold))
+                                            Text("PID \(item.pid)")
+                                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 5)
+                                                .frame(height: 18)
+                                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                            kindBadge(item.kind)
+                                            ForEach(item.ports, id: \.self) { port in
+                                                Text(port)
+                                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                                    .foregroundStyle(Theme.stop)
+                                                    .padding(.horizontal, 6)
+                                                    .frame(height: 18)
+                                                    .background(Theme.stop.opacity(dark ? 0.20 : 0.12), in: Capsule())
+                                            }
+                                            Spacer()
+                                            Text(item.elapsed)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(item.command)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                            .truncationMode(.middle)
+                                            .help(item.cwd.isEmpty ? item.command : "目录：\(item.cwd)\n命令：\(item.command)")
+                                    }
+
+                                    Button {
+                                        killItems([item])
+                                    } label: {
+                                        Text("关闭")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 26)
+                                    }
+                                    .buttonStyle(ActionStyle(tone: Theme.danger, variant: .tinted, radius: 6))
+                                    .help("终止该进程 (PID \(item.pid))")
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 9)
+                                .background(
+                                    checked ? accent.opacity(dark ? 0.14 : 0.08) : Color.primary.opacity(dark ? 0.045 : 0.025),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(checked ? accent.opacity(0.35) : Theme.surfaceBorder(colorScheme), lineWidth: 1)
+                                )
+                            }
+
+                            if !otherProcesses.isEmpty {
+                                Button {
+                                    showAllProcesses.toggle()
+                                    if !showAllProcesses {
+                                        selectedPIDs = selectedPIDs.intersection(Set(managedProcesses.map(\.pid)))
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: showAllProcesses ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                        Text(showAllProcesses ? "收起其他进程，仅看 QAs 托管 (\(managedProcesses.count))" : moreButtonTitle)
+                                            .font(.system(size: 12, weight: .medium))
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 30)
+                                }
+                                .buttonStyle(ActionStyle(
+                                    tone: (!showAllProcesses && !orphans.isEmpty) ? Theme.danger : .secondary,
+                                    variant: (!showAllProcesses && !orphans.isEmpty) ? .tinted : .outlined,
+                                    radius: 7
+                                ))
+                                .padding(.top, 2)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .frame(minHeight: 240, maxHeight: 340)
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                if !visible.isEmpty {
+                    let allSelected = selectedVisible.count == visible.count
+                    Button {
+                        if allSelected { selectedPIDs.removeAll() } else { selectedPIDs = Set(visible.map(\.pid)) }
+                    } label: {
+                        Text(allSelected ? "取消全选" : "全选 (\(visible.count))")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                    }
+                    .buttonStyle(ActionStyle(tone: .secondary, variant: .outlined, radius: 7))
+                }
+                Spacer()
+                if !selectedVisible.isEmpty {
+                    Button {
+                        let targets = visible.filter { selectedVisible.contains($0.pid) }
+                        killItems(targets)
+                    } label: {
+                        Label("关闭已选 (\(selectedVisible.count))", systemImage: "xmark.circle")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 12)
+                            .frame(height: 30)
+                    }
+                    .buttonStyle(ActionStyle(tone: Theme.danger, onFilled: .white, variant: .filled, radius: 7))
+                }
+                Button { dismiss() } label: {
+                    Text("完成")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .frame(width: 74, height: 30)
+                }
+                .buttonStyle(ActionStyle(tone: .primary, variant: .outlined, radius: 7))
+                .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 650)
+        .tint(accent)
+        .onAppear { refresh() }
+    }
+}
+
 struct Panel: View {
     @ObservedObject var model: Runner
     @Environment(\.colorScheme) private var colorScheme
@@ -2104,6 +2663,7 @@ struct Panel: View {
     @State private var showThemePicker = false
     @State private var showOnboarding = false
     @State private var showAIImport = false
+    @State private var inspectingProject: Project?
     @State private var copiedLog = false
     @State private var copiedCmd = false
 
@@ -2152,6 +2712,7 @@ struct Panel: View {
                     .disabled(!query.isEmpty)
                     .accessibilityLabel(p.name)
                     .accessibilityValue(folded ? "已折叠" : "已展开")
+                    icon("cpu", "检测项目进程") { inspectingProject = p }
                     icon("gearshape", "项目设置") { draft = Draft(project: p) }
                     icon("plus", "添加命令") { collapsed.remove(p.id); draft = Draft(project: p, action: Action()) }
                 }
@@ -2200,13 +2761,24 @@ struct Panel: View {
                     }
                 }
                 Spacer()
-                Button { draft = Draft(project: p, action: a) } label: {
-                    Label("编辑命令", systemImage: "square.and.pencil")
-                        .font(.system(size: 12, weight: .medium))
-                        .padding(.horizontal, 11)
-                        .frame(height: 30)
+                HStack(spacing: 6) {
+                    Button { inspectingProject = p } label: {
+                        Label("进程", systemImage: "cpu")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                    }
+                    .buttonStyle(ActionStyle(tone: .secondary, variant: .outlined, radius: 7))
+                    .help("检测并管理「\(p.name)」目录下的运行中进程与端口")
+
+                    Button { draft = Draft(project: p, action: a) } label: {
+                        Label("编辑命令", systemImage: "square.and.pencil")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 11)
+                            .frame(height: 30)
+                    }
+                    .buttonStyle(ActionStyle(tone: .primary, variant: .outlined, radius: 7))
                 }
-                .buttonStyle(ActionStyle(tone: .primary, variant: .outlined, radius: 7))
             }
 
             if let note = a.description, !note.isEmpty {
@@ -2467,6 +3039,11 @@ struct Panel: View {
                 .environment(\.themeAccent, model.accent)
                 .environment(\.themeOnAccent, model.onAccent)
         }
+        .sheet(item: $inspectingProject) { proj in
+            ProjectProcessesView(model: model, project: proj)
+                .environment(\.themeAccent, model.accent)
+                .environment(\.themeOnAccent, model.onAccent)
+        }
         .alert("配置读写失败", isPresented: Binding(get: { !model.error.isEmpty }, set: { _ in model.error = "" })) {
             Button("好") {}
         } message: { Text(model.error) }
@@ -2628,6 +3205,7 @@ class Desktop:NSObject,NSApplicationDelegate,NSWindowDelegate {
         show()
     }
     var hotkey:EventHotKeyRef?
+    var signalSources: [DispatchSourceSignal] = []
     var edgeTicks = 0
     var oldFrame = NSRect.zero
     var lastDrawerClosedAt: Date = .distantPast
@@ -2681,6 +3259,16 @@ class Desktop:NSObject,NSApplicationDelegate,NSWindowDelegate {
         if CommandLine.arguments.contains("--menu") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.status.button?.performClick(nil) }
         } else { show() }
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { [weak self] in
+                self?.model.terminateAllJobs()
+                NSApp.terminate(nil)
+            }
+            src.resume()
+            signalSources.append(src)
+        }
     }
     func applyLevel(){window.level = model.drawer || model.pinned ? .floating : .normal}
     func switchMode(to drawerMode: Bool) {
@@ -2753,7 +3341,7 @@ class Desktop:NSObject,NSApplicationDelegate,NSWindowDelegate {
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool {show();return true}
     func applicationWillTerminate(_ notification:Notification){
-        for p in model.jobs.values where p.processIdentifier > 1 {kill(-p.processIdentifier,SIGTERM)}
+        model.terminateAllJobs()
     }
 }
 let application = NSApplication.shared

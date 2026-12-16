@@ -71,7 +71,12 @@ TARGET_APP="$APP_BUNDLE"
 
 if $INSTALL; then
   echo "==> Installing to $HOME/Applications/$APP_NAME.app..."
-  pkill -x "$EXEC_NAME" 2>/dev/null || true
+  osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -x "$EXEC_NAME" >/dev/null 2>&1 || break
+    sleep 0.2
+  done
+  pkill -TERM -x "$EXEC_NAME" 2>/dev/null || true
   sleep 0.3
   mkdir -p "$HOME/Applications"
   rm -rf "$HOME/Applications/$APP_NAME.app"
