@@ -1,52 +1,56 @@
 # QAs for macOS
 
-一个轻量、原生、零外部依赖的 macOS 开发者本地命令管理与实时日志工具（基于 SwiftUI + AppKit，单文件核心实现）。
+QAs 是一款用 SwiftUI 和 AppKit 编写的 macOS 命令管理工具。按项目保存常用命令，在主窗口、右侧抽屉或菜单栏启动和停止任务，在主窗口查看实时日志。
 
-用于集中管理多个本地项目的 `dev`、`build`、`test`、后端服务或脚本命令，支持一键启停/重启、实时日志查看、菜单栏快捷面板、贴边右侧抽屉、主题配色切换以及 **AI 快捷导入配置**。
+[下载最新源码 ZIP](https://github.com/zhujian-xin/QAs/archive/refs/heads/main.zip) · [查看配置示例](#配置文件说明) · [MIT 许可证](LICENSE)
 
-## 核心特性
+## 下载与安装
 
-- **原生轻量**：纯 SwiftUI + AppKit，无 Electron、无第三方依赖，秒开低占用。
-- **多项目管理与实时日志**：按项目分组折叠/展开命令，一键启动、停止、重启，实时流式查看并复制/清空终端输出，自动剥离 ANSI 控制符并记录运行时长（侧边栏紧凑时长 + 详情页与悬停完整时长）。
-- **双窗口形态**：
-  - **独立窗口模式**：标准 macOS 窗口，适合并排查看日志；
-  - **右侧抽屉模式**：光标触碰屏幕右边缘自动呼出、点击外部自动失焦收起，点击图钉可置顶保持展开。
-- **菜单栏快捷面板**：点击顶部状态栏图标，无需切换当前窗口即可随时启停任意项目服务，查看运行中任务数。
-- **主题配色系统**：内置 6 套业界常用主题色（默认经典蓝 `#2563EB`、极光靛、翡翠青、森林绿、琥珀橙、玫瑰红），支持系统原生取色器自定义任意颜色并自动计算文字对比度。
-- **AI 快捷配置 & 热更新**：
-  - 内置「AI 快捷导入」弹窗：一键复制标准提示词发给任意 AI（ChatGPT / Claude / DeepSeek / Cursor 等），粘贴返回的 JSON 预览并支持「智能合并」或「覆盖全部配置」（覆盖前自动备份旧配置，最多保留 10 份并支持弹窗内一键恢复）；
-  - 监听本地 `actions.json` 变更自动热重载，附带 [Agent Skill](skills/qas-setup/SKILL.md)，本地 AI 编程助手可直接写入配置实时生效。
-- **新手引导教程**：首次启动自动引导，随时可点击右上角 `？` 重新查看。
-
-## 环境要求
-
-- macOS 14.0+（Sonoma 及以上）
-- Xcode Command Line Tools（用于从源码编译，可通过 `xcode-select --install` 安装）
-
-## 快速开始
-
-### 方式一：从源码一键编译并安装（推荐）
+需要 macOS 14 或更高版本，以及包含 `git` 和 `swiftc` 的 Xcode 命令行工具。首次安装工具时，在终端运行以下命令，按系统提示完成安装后再继续。
 
 ```bash
-git clone https://github.com/<your-username>/QAs.git
-cd QAs
-chmod +x scripts/build.sh
+xcode-select --install
+```
 
-# 编译、运行自检、安装到 ~/Applications 并启动
+### 用 Git 安装
+
+在准备存放源码的目录中打开终端，执行以下命令。
+
+```bash
+git clone https://github.com/zhujian-xin/QAs.git
+cd QAs
 ./scripts/build.sh --install --launch
 ```
 
-### 方式二：打包通用二进制 / 发布压缩包
+### 用源码 ZIP 安装
+
+下载上方的源码 ZIP，在访达中双击解压。假设解压后的 `QAs-main` 文件夹位于「下载」目录，运行以下命令。如果文件夹位置或名称不同，请将第一行改成实际路径。
 
 ```bash
-# 构建 Apple Silicon + Intel 通用二进制并生成 dist/QAs-macOS.zip
+cd "$HOME/Downloads/QAs-main"
+bash scripts/build.sh --install --launch
+```
+
+两种方式都会在本机编译并执行自检，然后将应用安装到 `~/Applications/QAs.app` 并启动。以后可以在访达中打开应用，或在终端执行 `open "$HOME/Applications/QAs.app"`。
+
+### 更新已安装的版本
+
+先停止正在运行的任务。安装脚本会退出 QAs 并替换应用。使用 Git 安装的用户在原仓库根目录执行以下命令，使用 ZIP 的用户重新下载并按上面的步骤安装。
+
+```bash
+git pull --ff-only
+./scripts/build.sh --install --launch
+```
+
+### 本地试用与打包
+
+在源码根目录执行 `./scripts/build.sh --launch` 可直接启动 `dist/QAs.app`。如需生成同时支持 Apple Silicon 和 Intel 的应用压缩包，执行以下命令，产物为 `dist/QAs-macOS.zip`。
+
+```bash
 ./scripts/build.sh --universal --zip
 ```
 
-> **提示（macOS 首次打开未公证应用）**：如果你从 GitHub Releases 直接下载预编译 `.app` 并遇到「无法验证开发者 / 已损坏」提示，可在终端执行以下命令解除隔离属性后重新打开：
-> ```bash
-> xattr -cr "/Applications/QAs.app"
-> ```
+运行 `./scripts/build.sh --help` 查看全部参数。
 
 ## 使用 AI 快速配置项目与命令
 
@@ -64,26 +68,28 @@ Agent 会自动扫描仓库脚本并写入配置文件，QAs 会通过目录监�
 
 ## 配置文件说明
 
-所有项目与命令配置以纯文本 JSON 保存在：
+QAs 将项目和命令保存在以下文件中。手动编辑前请先备份该文件。
 
 ```text
 ~/Library/Application Support/QAs/actions.json
 ```
 
+可以将下面的示例粘贴到「AI 导入」，选择「智能合并」，然后运行「查看工作目录」。日志会显示 `/tmp` 或 macOS 解析后的 `/private/tmp`。
+
+`path` 是项目根目录的绝对路径，`cwd` 相对于该目录，`.` 表示项目根目录。QAs 通过 `/bin/zsh -lc` 执行 `command`。新增项目和命令时可以省略 `id`，QAs 会自动生成。
+
 ```json
 {
   "workspaces": [
     {
-      "id": "550e8400-e29b-41d4-a716-446655440000",
-      "name": "my-web-app",
-      "path": "/Users/you/projects/my-web-app",
+      "name": "QAs 示例",
+      "path": "/tmp",
       "actions": [
         {
-          "id": "550e8400-e29b-41d4-a716-446655440001",
-          "name": "dev",
+          "name": "查看工作目录",
           "cwd": ".",
-          "command": "npm run dev",
-          "description": "启动本地开发服务器"
+          "command": "pwd",
+          "description": "打印当前工作目录"
         }
       ]
     }
